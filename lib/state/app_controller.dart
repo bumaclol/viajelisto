@@ -3,10 +3,17 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../data/default_lists.dart';
+import '../logic/account_merge.dart';
+import '../logic/trip_calculator.dart';
 import '../models/packing_item.dart';
 import '../models/packing_list.dart';
 import '../models/trip_draft.dart';
+import '../services/google_redirect.dart';
+import '../services/phone_bridge.dart';
 import '../services/storage_service.dart';
+import '../utils/format.dart';
+
+enum CloudSave { browser, saving, saved, failed }
 
 class AppController extends ChangeNotifier {
   AppController(this._storage);
@@ -20,16 +27,117 @@ class AppController extends ChangeNotifier {
   String? sessionPhoto;
   String? sessionPhone;
   bool notificationsEnabled = true;
+  String languageCode = 'es';
   bool hideEmail = false;
+  final Set<String> _alerts = {};
+  CloudSave cloudSave = CloudSave.browser;
+  String? cloudSaveDetail;
+  RemoteSnapshot? pendingMerge;
 
   bool get signedIn => sessionEmail != null;
   bool get usesCloud => _storage.usesCloud;
+
+  Future<void> warmCloud() => _storage.warmCloud();
   String? pendingToken;
 
   Future<void> _persist() async {
     await _storage.saveLists(lists);
     await _storage.saveTrips(trips);
-    await _storage.pushCloud(lists, trips);
+    if (!signedIn || !usesCloud) {
+      cloudSave = CloudSave.browser;
+      cloudSaveDetail = null;
+      notifyListeners();
+      return;
+    }
+    cloudSave = CloudSave.saving;
+    cloudSaveDetail = null;
+    notifyListeners();
+    final error = await _storage.pushCloud(lists, trips);
+    cloudSave = error == null ? CloudSave.saved : CloudSave.failed;
+    cloudSaveDetail = error;
+    notifyListeners();
+  }
+
+  Future<void> _reconcile({
+    bool seededExample = false,
+    bool restoreAccountData = false,
+  }) async {
+    final remote = await _storage.fetchRemote();
+    if (remote.error != null) {
+      cloudSave = CloudSave.failed;
+      cloudSaveDetail = remote.error;
+      pendingMerge = null;
+      return;
+    }
+    if (!remote.synced) {
+      await _persist();
+      return;
+    }
+    final remoteTrips = remote.trips.isEmpty ? [TripDraft()] : remote.trips;
+    if (restoreAccountData &&
+        sameTripPayload(lists, trips, DefaultLists.build(), [TripDraft()])) {
+      lists = remote.lists;
+      trips = remoteTrips;
+      pendingMerge = null;
+      cloudSave = CloudSave.saved;
+      cloudSaveDetail = null;
+      await _storage.saveLists(lists);
+      await _storage.saveTrips(trips);
+      return;
+    }
+    if (seededExample && remoteTrips.every((trip) => trip.isBlankDraft)) {
+      lists = mergeLists(lists, remote.lists);
+      pendingMerge = null;
+      await _persist();
+      return;
+    }
+    if (sameTripPayload(lists, trips, remote.lists, remoteTrips)) {
+      cloudSave = CloudSave.saved;
+      cloudSaveDetail = null;
+      pendingMerge = null;
+      return;
+    }
+    pendingMerge = RemoteSnapshot(synced: true, lists: remote.lists, trips: remoteTrips);
+    cloudSave = CloudSave.browser;
+    cloudSaveDetail = 'Hay datos distintos en tu cuenta.';
+  }
+
+  Future<void> keepBrowserData() async {
+    pendingMerge = null;
+    await _persist();
+  }
+
+  Future<void> useAccountData() async {
+    final remote = pendingMerge;
+    pendingMerge = null;
+    if (remote == null) return;
+    lists = remote.lists;
+    trips = remote.trips.isEmpty ? [TripDraft()] : remote.trips;
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> combineAccount() async {
+    final remote = pendingMerge;
+    pendingMerge = null;
+    if (remote == null) return;
+    final remoteTrip = remote.trips.isEmpty ? TripDraft() : remote.trips.first;
+    lists = mergeLists(lists, remote.lists);
+    trips = [mergeTrip(trips.isEmpty ? TripDraft() : trips.first, remoteTrip)];
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> _enterSession() async {
+    sessionEmail = await _storage.sessionEmail();
+    sessionName = await _storage.sessionName();
+    sessionPhoto = await _storage.sessionPhoto();
+    sessionPhone = await _storage.sessionPhone();
+    final restoreAccountData = _storage.takeAccountDataRestoreRequest();
+    if (signedIn && usesCloud) {
+      await _reconcile(restoreAccountData: restoreAccountData);
+    }
+    notifyListeners();
   }
 
   Future<void> load() async {
@@ -37,12 +145,17 @@ class AppController extends ChangeNotifier {
       await _storage.open();
       lists = await _storage.loadLists();
       trips = await _storage.loadTrips();
+      if (trips.isEmpty) trips = [TripDraft()];
+      final seed = await _storage.replaceBlankTripWithExample(lists, trips);
+      trips = seed.trips;
       sessionEmail = await _storage.sessionEmail();
       sessionName = await _storage.sessionName();
       sessionPhoto = await _storage.sessionPhoto();
       sessionPhone = await _storage.sessionPhone();
       notificationsEnabled = await _storage.notificationsEnabled();
+      languageCode = await _storage.languageCode();
       hideEmail = await _storage.hideEmail();
+      if (signedIn && usesCloud) await _reconcile(seededExample: seed.applied);
     } finally {
       loading = false;
       notifyListeners();
@@ -124,6 +237,8 @@ class AppController extends ChangeNotifier {
     item.packed = packed;
     notifyListeners();
     await _persist();
+    final list = listById(listId);
+    if (list != null) _watchList(list);
   }
 
   Future<void> deleteItem(String listId, String itemId) async {
@@ -145,6 +260,7 @@ class AppController extends ChangeNotifier {
     trips = next.isEmpty ? [TripDraft()] : next;
     notifyListeners();
     await _persist();
+    _watchBudget();
   }
 
   Future<String?> signIn({
@@ -153,13 +269,21 @@ class AppController extends ChangeNotifier {
   }) async {
     final error = await _storage.login(email: email, password: password);
     if (error != null) return error;
-    sessionEmail = await _storage.sessionEmail();
-    sessionName = await _storage.sessionName();
-    sessionPhoto = await _storage.sessionPhoto();
-    sessionPhone = await _storage.sessionPhone();
-    lists = await _storage.loadLists();
-    trips = await _storage.loadTrips();
-    notifyListeners();
+    await _enterSession();
+    return null;
+  }
+
+  Future<String?> signInWithGoogle(String idToken) async {
+    final error = await _storage.signInWithGoogle(idToken);
+    if (error != null) return error;
+    await _enterSession();
+    return null;
+  }
+
+  Future<String?> signInWithProvider(String provider) async {
+    final error = await _storage.signInWithProvider(provider);
+    if (error != null) return error;
+    await _enterSession();
     return null;
   }
 
@@ -171,11 +295,7 @@ class AppController extends ChangeNotifier {
     final error = await _storage.register(name: name, email: email, password: password);
     pendingToken = _storage.pendingToken;
     if (error != null) return error;
-    sessionEmail = await _storage.sessionEmail();
-    sessionName = await _storage.sessionName();
-    sessionPhoto = await _storage.sessionPhoto();
-    sessionPhone = await _storage.sessionPhone();
-    notifyListeners();
+    await _enterSession();
     return null;
   }
 
@@ -185,10 +305,30 @@ class AppController extends ChangeNotifier {
     return error;
   }
 
+  Future<String?> resendConfirmation(String email) {
+    return _storage.resendConfirmation(email);
+  }
+
   Future<String?> requestRecovery(String email) async {
     final error = await _storage.requestRecovery(email);
     pendingToken = _storage.pendingToken;
     return error;
+  }
+
+  Future<String?> requestLoginCode(String email) async {
+    final error = await _storage.requestLoginCode(email);
+    pendingToken = _storage.pendingToken;
+    return error;
+  }
+
+  Future<String?> signInWithCode({
+    required String email,
+    required String code,
+  }) async {
+    final error = await _storage.loginWithCode(email: email, code: code);
+    if (error != null) return error;
+    await _enterSession();
+    return null;
   }
 
   Future<String?> completeRecovery({
@@ -228,10 +368,26 @@ class AppController extends ChangeNotifier {
     return _storage.resetPassword(email: email, password: password, confirm: confirm);
   }
 
-  Future<void> setNotificationsEnabled(bool value) async {
+  Future<String?> setNotificationsEnabled(bool value) async {
+    if (value) {
+      final allowed = await requestAlerts();
+      if (!allowed) {
+        notificationsEnabled = false;
+        notifyListeners();
+        await _storage.setNotificationsEnabled(false);
+        return 'El navegador bloqueó los avisos. Actívalos en los permisos del sitio.';
+      }
+    }
     notificationsEnabled = value;
     notifyListeners();
     await _storage.setNotificationsEnabled(value);
+    return null;
+  }
+
+  Future<void> setLanguage(String code) async {
+    languageCode = code == 'en' ? 'en' : 'es';
+    notifyListeners();
+    await _storage.setLanguageCode(languageCode);
   }
 
   Future<void> setHideEmail(bool value) async {
@@ -259,11 +415,15 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> signOut() async {
+    forgetGoogleSession();
     await _storage.logout();
     sessionEmail = null;
     sessionName = null;
     sessionPhoto = null;
     sessionPhone = null;
+    pendingMerge = null;
+    cloudSave = CloudSave.browser;
+    cloudSaveDetail = null;
     notifyListeners();
   }
 
@@ -277,4 +437,46 @@ class AppController extends ChangeNotifier {
   }
 
   String _id() => DateTime.now().microsecondsSinceEpoch.toString();
+
+  void _ping(String key, String title, String body) {
+    if (!notificationsEnabled || _alerts.contains(key)) return;
+    _alerts.add(key);
+    showAlert(title, body);
+  }
+
+  void _watchList(PackingList list) {
+    final key = 'packed-${list.id}';
+    final complete = list.items.isNotEmpty && list.packedCount == list.items.length;
+    if (!complete) {
+      _alerts.remove(key);
+      return;
+    }
+    _ping(key, 'Equipaje listo', '${list.name} está completo.');
+  }
+
+  void _watchBudget() {
+    const key = 'budget';
+    if (trips.isEmpty) {
+      _alerts.remove(key);
+      return;
+    }
+    final trip = trips.first;
+    final preview = previewTrip(
+      distance: trip.distance,
+      consumption: trip.consumption,
+      fuelPrice: trip.fuelPrice,
+      tolls: trip.tolls,
+      budget: trip.budget,
+      passengers: trip.passengers < 1 ? 1 : trip.passengers,
+      liters: trip.liters,
+      otherExpenses: trip.otherExpenses,
+      extraAmounts: [for (final extra in trip.extras) extra.amount],
+    );
+    if (preview is! CostReady || preview.result.withinBudget != false) {
+      _alerts.remove(key);
+      return;
+    }
+    final missing = preview.result.budgetDifference?.abs() ?? 0;
+    _ping(key, 'Presupuesto superado', 'Te pasas ${formatMoney(missing)} por persona.');
+  }
 }

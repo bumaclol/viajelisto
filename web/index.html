@@ -19,6 +19,7 @@
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="Planificador de equipaje y costos de viaje compartido">
+  <meta name="google-signin-client_id" content="798614168486-2f1rh7quro0s2ea52hd6gf9aptotsfp0.apps.googleusercontent.com">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
@@ -31,8 +32,61 @@
 
   <title>TravelEquality</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #268565;
+    }
+  </style>
 </head>
 <body>
+  <script>
+    (function () {
+      var hash = window.location.hash || '';
+      var body = hash.charAt(0) === '#' ? hash.substring(1) : hash;
+      if (body.indexOf('id_token=') !== -1 || body.indexOf('error=') !== -1) {
+        sessionStorage.setItem('viajelisto_google_hash', body);
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    })();
+    window.viajelistoInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', function (event) {
+      event.preventDefault();
+      window.viajelistoInstallPrompt = event;
+    });
+    window.viajelistoInstalled = function () {
+      return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    };
+    window.viajelistoCanInstall = function () {
+      return !!window.viajelistoInstallPrompt;
+    };
+    window.viajelistoInstall = async function () {
+      var promptEvent = window.viajelistoInstallPrompt;
+      if (!promptEvent) return 'manual';
+      promptEvent.prompt();
+      var choice = await promptEvent.userChoice;
+      window.viajelistoInstallPrompt = null;
+      return choice && choice.outcome ? choice.outcome : 'dismissed';
+    };
+    window.viajelistoAskNotify = async function () {
+      if (!('Notification' in window)) return 'unsupported';
+      try {
+        return await Notification.requestPermission();
+      } catch (error) {
+        return 'denied';
+      }
+    };
+    window.viajelistoNotify = function (title, body) {
+      if (!('Notification' in window) || Notification.permission !== 'granted') return false;
+      try {
+        new Notification(title, { body: body, icon: 'icons/Icon-192.png' });
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+  </script>
   <!--
     You can customize the "flutter_bootstrap.js" script.
     This is useful to provide a custom configuration to the Flutter loader

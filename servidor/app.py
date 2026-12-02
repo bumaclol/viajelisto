@@ -17,7 +17,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from fastapi import FastAPI, Header, Request
+from fastapi import BackgroundTasks, FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
@@ -155,6 +155,28 @@ def issue_token(connection, user_id: int, kind: str, hours: int) -> str:
         (token, user_id, kind, expires),
     )
     return token
+
+
+def issue_code(connection, user_id: int, kind: str, minutes: int) -> str:
+    connection.execute("DELETE FROM tokens WHERE user_id = ? AND kind = ?", (user_id, kind))
+    while True:
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        exists = connection.execute("SELECT 1 FROM tokens WHERE token = ?", (code,)).fetchone()
+        if exists is None:
+            break
+    connection.execute(
+        "INSERT INTO tokens (token, user_id, kind, expires_at) VALUES (?, ?, ?, ?)",
+        (code, user_id, kind, stamp(now() + timedelta(minutes=minutes))),
+    )
+    return code
+
+
+def enviar_confirmacion_en_segundo_plano(email: str, user_id: int, code: str) -> None:
+    if enviar_codigo(email, code, minutos=15):
+        return
+    print("correo_confirmacion_no_enviado")
+    with _LOCK, connect() as connection:
+        connection.execute("DELETE FROM tokens WHERE user_id = ? AND kind = ?", (user_id, "verify"))
 
 
 def take_token(connection, token: str, kind: str):
@@ -322,7 +344,7 @@ def salud() -> dict:
 # 8. RUTAS DE AUTENTICACIÓN Y GESTIÓN DE CUENTAS
 # ==========================================
 @app.post("/auth/registro")
-def registro(body: RegistroIn, request: Request):
+def registro(body: RegistroIn, request: Request, background_tasks: BackgroundTasks):
     if limited(request, "registro"):
         return fail(429, "Demasiados intentos. Espera unos minutos.")
     name = body.name.strip()
@@ -333,6 +355,8 @@ def registro(body: RegistroIn, request: Request):
         return fail(400, "Escribe un correo válido.")
     if len(body.password) < 6:
         return fail(400, "La contraseña necesita al menos 6 caracteres.")
+    if not correo_disponible():
+        return fail(503, "El servidor no tiene un proveedor de correo conectado para enviar el código.")
 
     with _LOCK, connect() as connection:
         existing = connection.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
@@ -342,20 +366,10 @@ def registro(body: RegistroIn, request: Request):
             "INSERT INTO users (name, email, password_hash, verified) VALUES (?, ?, ?, 0)",
             (name, email, hash_password(body.password)),
         )
-        token = issue_token(connection, cursor.lastrowid, "verify", 24)
-    if enviar_codigo(email, token, minutos=24 * 60):
-        return {"ok": True, "mensaje": "Revisa tu correo para confirmar la cuenta."}
-    with _LOCK, connect() as connection:
-        connection.execute("DELETE FROM tokens WHERE token = ?", (token,))
-        connection.execute("UPDATE users SET verified = 1 WHERE email = ?", (email,))
-        row = connection.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        session = issue_token(connection, row["id"], "session", 24 * 30)
-    return {
-        "ok": True,
-        "token": session,
-        "mensaje": "La cuenta quedó creada. No se pudo enviar el correo de confirmación.",
-        **public_user(row),
-    }
+        user_id = cursor.lastrowid
+        code = issue_code(connection, user_id, "verify", 15)
+    background_tasks.add_task(enviar_confirmacion_en_segundo_plano, email, user_id, code)
+    return {"ok": True, "mensaje": "La cuenta se creó. Revisa tu correo para confirmar."}
 
 
 @app.post("/auth/social")
@@ -426,7 +440,9 @@ def google_login(body: GoogleIn, request: Request):
 
 
 @app.post("/auth/confirmar")
-def confirmar(body: TokenIn):
+def confirmar(body: TokenIn, request: Request):
+    if limited(request, "confirmar"):
+        return fail(429, "Demasiados intentos. Espera unos minutos.")
     with _LOCK, connect() as connection:
         row = take_token(connection, body.token.strip(), "verify")
         if row is None:
@@ -434,6 +450,33 @@ def confirmar(body: TokenIn):
         connection.execute("UPDATE users SET verified = 1 WHERE id = ?", (row["id"],))
         connection.execute("DELETE FROM tokens WHERE token = ?", (body.token.strip(),))
     return {"ok": True}
+
+
+@app.post("/auth/reenviar-confirmacion")
+def reenviar_confirmacion(body: CorreoIn, request: Request):
+    if limited(request, "reenviar_confirmacion"):
+        return fail(429, "Demasiados intentos. Espera unos minutos.")
+    email = body.direccion()
+    if not looks_like_email(email):
+        return fail(400, "Escribe un correo válido.")
+    if not correo_disponible():
+        return fail(503, "El servidor no tiene un proveedor de correo conectado para enviar el código.")
+
+    code = None
+    user_id = None
+    with _LOCK, connect() as connection:
+        row = connection.execute(
+            "SELECT id, verified FROM users WHERE email = ?",
+            (email,),
+        ).fetchone()
+        if row is not None and not row["verified"]:
+            user_id = row["id"]
+            code = issue_code(connection, user_id, "verify", 15)
+    if code is not None and not enviar_codigo(email, code, minutos=15):
+        with _LOCK, connect() as connection:
+            connection.execute("DELETE FROM tokens WHERE user_id = ? AND kind = ?", (user_id, "verify"))
+        return fail(503, "No se pudo enviar el correo. Inténtalo más tarde.")
+    return {"ok": True, "mensaje": "Si la cuenta requiere confirmación, enviaremos un nuevo código."}
 
 
 @app.post("/auth/entrar")
@@ -676,12 +719,7 @@ def solicitar_codigo(body: CorreoIn, request: Request):
         row = connection.execute("SELECT id, verified FROM users WHERE email = ?", (email,)).fetchone()
         if row is not None and row["verified"]:
             user_id = row["id"]
-            code = f"{secrets.randbelow(1_000_000):06d}"
-            connection.execute("DELETE FROM tokens WHERE user_id = ? AND kind = ?", (user_id, "login"))
-            connection.execute(
-                "INSERT INTO tokens (token, user_id, kind, expires_at) VALUES (?, ?, ?, ?)",
-                (code, user_id, "login", stamp(now() + timedelta(minutes=15))),
-            )
+            code = issue_code(connection, user_id, "login", 15)
     if code is not None and not enviar_codigo(email, code):
         with _LOCK, connect() as connection:
             connection.execute("DELETE FROM tokens WHERE user_id = ? AND kind = ?", (user_id, "login"))
@@ -690,22 +728,34 @@ def solicitar_codigo(body: CorreoIn, request: Request):
 
 
 @app.post("/api/verificar-ingreso")
-def verificar_ingreso(body: VerificarIngresoIn):
+def verificar_ingreso(body: VerificarIngresoIn, request: Request):
+    if blocked(request, "verificar_ingreso"):
+        return fail(429, "Demasiados intentos. Espera unos minutos.")
     email = body.correo.strip().lower()
     code = body.codigo.strip()
+    if (
+        not looks_like_email(email)
+        or len(code) != 6
+        or any(digit not in "0123456789" for digit in code)
+    ):
+        note_attempt(request, "verificar_ingreso")
+        return fail(400, "Código inválido.")
     with _LOCK, connect() as connection:
         row = connection.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        if row is None:
+        if row is None or not row["verified"]:
+            note_attempt(request, "verificar_ingreso")
             return fail(400, "Código inválido.")
         saved = connection.execute(
             "SELECT expires_at FROM tokens WHERE user_id = ? AND kind = ? AND token = ?",
             (row["id"], "login", code),
         ).fetchone()
         if saved is None or _cuando(saved["expires_at"]) < now():
+            note_attempt(request, "verificar_ingreso")
             return fail(400, "Código inválido.")
         connection.execute("DELETE FROM tokens WHERE user_id = ? AND kind = ?", (row["id"], "login"))
         token = issue_token(connection, row["id"], "session", 24 * 30)
         user = public_user(row)
+    _ATTEMPTS.pop(client_key(request, "verificar_ingreso"), None)
     return {"success": True, "token": token, **user}
 
 
