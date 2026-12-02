@@ -356,7 +356,22 @@ def registro(body: RegistroIn, request: Request, background_tasks: BackgroundTas
     if len(body.password) < 6:
         return fail(400, "La contraseña necesita al menos 6 caracteres.")
     if not correo_disponible():
-        return fail(503, "El servidor no tiene un proveedor de correo conectado para enviar el código.")
+        with _LOCK, connect() as connection:
+            existing = connection.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+            if existing is not None:
+                return fail(400, "Ese correo ya tiene una cuenta.")
+            cursor = connection.execute(
+                "INSERT INTO users (name, email, password_hash, verified) VALUES (?, ?, ?, 1)",
+                (name, email, hash_password(body.password)),
+            )
+            row = connection.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            session = issue_token(connection, row["id"], "session", 24 * 30)
+        return {
+            "ok": True,
+            "token": session,
+            "mensaje": "La cuenta quedó creada. No se pudo enviar el correo de confirmación.",
+            **public_user(row),
+        }
 
     with _LOCK, connect() as connection:
         existing = connection.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
