@@ -5,9 +5,36 @@ alwaysApply: true
 
 # Publicar GitHub y Render
 
-Cuando un cambio de TravelEquality queda listo, súbelo a GitHub y a Render en el mismo turno. No lo dejes solo en el computador.
+Cuando un cambio queda listo, súbelo en el mismo turno. No lo dejes solo en el computador.
 
-- GitHub: rama `main` de https://github.com/bumaclol/viajelisto. Haz commit y `git push origin main`. No uses `--force`.
-- Render: el sitio https://viajelisto.onrender.com sale de la rama `servidor/render`, carpeta `servidor`. Después de `flutter build web`, copia `build/web` a `servidor/publico`, súbelo en `servidor/render` y espera a que la dirección pública muestre el cambio.
-- No subas `render-wt/`, contraseñas, tokens ni la base `servidor/datos/`.
-- Si el push a `main` pide aprobación, pídela y vuelve a intentarlo. No lo dejes pendiente.
+## Documentos del curso
+
+Word, PowerPoint y las carpetas `fase 1`, `fase 2`, `fase 3` y `grupo 8` van solo a GitHub.
+
+- Commit en `main` y `git push origin main`.
+- No compiles la app ni toques Render.
+
+## Cambios de la app
+
+Si cambia `lib/`, `web/`, `servidor/` o el comportamiento del sitio:
+
+1. Commit y `git push origin main` en https://github.com/bumaclol/viajelisto.
+2. `flutter build web`.
+3. Copia `build/web` a `servidor/publico`.
+4. En el worktree `render-wt`, súbelo a la rama `servidor/render`.
+5. Espera a que https://viajelisto.onrender.com muestre el cambio. `/salud` debe responder `ok`.
+
+Render usa la carpeta `servidor`, el build `pip install -r requirements.txt` y el start `python app.py`.
+
+## No subir
+
+- `render-wt/`, `.vs/`, `servidor/datos/` ni `.env`.
+- Contraseñas, tokens, la URI de la base ni llaves de Supabase.
+- `SUPABASE_DB_URL` no va en el repositorio. En Render es la URI `postgresql://` del pooler, puerto 6543. No es la URL `https://` ni la publishable key.
+
+## Git
+
+- No uses `--force` ni rebases interactivos.
+- No renombres, borres ni reemplaces el repositorio.
+- Si `main` pide aprobación, pídela y repite el mismo push.
+- Si el remoto va adelante, `git pull origin main` (merge) y después push.
